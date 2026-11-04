@@ -41,6 +41,7 @@ final class PostPayload
         'post_type',
         'date',
         'modified',
+        'categories',
     ];
 
     /**
@@ -122,6 +123,7 @@ final class PostPayload
                 'post_type'          => sanitize_key($post->post_type),
                 'date'               => esc_html((string) get_the_date('', $post)),
                 'modified'           => esc_html((string) get_the_modified_date('', $post)),
+                'categories'         => self::get_category_names($post),
                 default              => null,
             };
         }
@@ -194,6 +196,29 @@ final class PostPayload
         }
 
         return $rendered;
+    }
+
+    /**
+     * Returns the names of the categories assigned to the post.
+     *
+     * Always a list, never false/null: a post type that does not use the
+     * `category` taxonomy, or a post with no terms, yields []. Keeping the type
+     * stable means a listener can call .join()/.includes() without guarding.
+     *
+     * @return string[]
+     */
+    private static function get_category_names(\WP_Post $post): array
+    {
+        $terms = get_the_terms($post, 'category');
+
+        if (!is_array($terms)) {
+            return [];
+        }
+
+        return array_values(array_map(
+            static fn(\WP_Term $term): string => esc_html($term->name),
+            $terms
+        ));
     }
 
     /**

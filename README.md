@@ -118,8 +118,11 @@ document.addEventListener('lpb:item-selected', function (event) {
     var post    = event.detail.post;   // the same object as LoopPopupBridge.posts[postId]
 
     console.log(post.title, post.custom_meta);
+    console.log(post.categories);          // e.g. ["News", "Events"]
 });
 ```
+
+`post.categories` is always an array of category names (HTML-escaped, like every other string in the payload). It is `[]` when the post has no categories or its post type does not use the `category` taxonomy.
 
 It fires roughly two animation frames after the click, **before the popup opens**, with `custom_meta` already complete. Two frames because the click animation is allowed to paint first — a slow listener slows the event, never the animation.
 
@@ -214,6 +217,7 @@ Most page loads never touch this route — the payload is rendered inline. It se
   "post_type": "post",
   "featured_image": "https://example.com/wp-content/uploads/hero.jpg",
   "featured_image_alt": "Hero image alt text",
+  "categories": ["News", "Events"],
   "custom_meta": {
     "event_date": "2025-06-01"
   },
@@ -350,6 +354,11 @@ The Plugins screen also adds a **Check for updates** row action. That action is 
 ---
 
 ## Changelog
+
+### 1.8.0
+- The post payload now includes `categories`: an array of the names of the categories assigned to the post. It reaches `lpb:item-selected` listeners as `event.detail.post.categories`, and the REST endpoint returns it too, so items inserted later by infinite scroll or other AJAX carry it as well.
+- `categories` is always an array: `[]` when the post has no categories or its post type does not use the `category` taxonomy. Names are HTML-escaped like every other string in the payload, so a category named "News & Events" arrives as `News &amp; Events`.
+- `categories` is a cheap field, so it is always preloaded and never gated the way `content` is. It adds a few bytes per entry.
 
 ### 1.7.3
 - **Clicked Post Field (Form Text)** now populates Elementor **Atomic Form** fields. Elementor's Atomic Input and Text area have no value or default-value prop, so their only dynamic-tag-capable text setting is the placeholder — the marker rendered as `placeholder="lpb-bind:…"`, which the frontend never read, and the field was skipped. Atomic Input and Text area now populate their live `.value` from the placeholder-borne marker.

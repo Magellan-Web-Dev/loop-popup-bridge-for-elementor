@@ -9,6 +9,7 @@ if (!defined('ABSPATH')) exit;
 use Elementor\Controls_Manager;
 use Elementor\Core\DynamicTags\Tag;
 use Elementor\Modules\DynamicTags\Module as TagsModule;
+use LoopPopupBridge\Support\AtomicTextBindings;
 use LoopPopupBridge\Support\FieldRegistry;
 
 /**
@@ -16,9 +17,11 @@ use LoopPopupBridge\Support\FieldRegistry;
  */
 final class ClickedPostFieldTag extends Tag
 {
+    public const NAME = 'lpb-clicked-post-field';
+
     public function get_name(): string
     {
-        return 'lpb-clicked-post-field';
+        return self::NAME;
     }
 
     public function get_title(): string
@@ -92,16 +95,26 @@ final class ClickedPostFieldTag extends Tag
 
         $fallback = sanitize_text_field((string) $this->get_settings('fallback'));
 
-        echo '<span data-lpb-field="' . esc_attr($binding['field']) . '"';
+        $html = '<span data-lpb-field="' . esc_attr($binding['field']) . '"';
 
         if ('meta' === $binding['field'] && '' !== $binding['meta_key']) {
-            echo ' data-lpb-meta-key="' . esc_attr($binding['meta_key']) . '"';
+            $html .= ' data-lpb-meta-key="' . esc_attr($binding['meta_key']) . '"';
         }
 
         if ('' !== $fallback) {
-            echo ' data-lpb-fallback="' . esc_attr($fallback) . '"';
+            $html .= ' data-lpb-fallback="' . esc_attr($fallback) . '"';
         }
 
-        echo '>' . esc_html($fallback) . '</span>';
+        $html .= '>' . esc_html($fallback) . '</span>';
+
+        // Inside a bound atomic widget, Elementor's HTML sanitiser would strip
+        // every attribute off the span, so emit a token that survives it and let
+        // FrontendManager put the span back once the widget has rendered.
+        if (AtomicTextBindings::is_capturing()) {
+            echo AtomicTextBindings::tokenize($html, $fallback); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+            return;
+        }
+
+        echo $html; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
     }
 }

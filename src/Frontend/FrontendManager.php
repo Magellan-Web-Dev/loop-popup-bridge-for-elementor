@@ -8,6 +8,8 @@ if (!defined('ABSPATH')) exit;
 
 use Elementor\Element_Base;
 use Elementor\Widget_Base;
+use LoopPopupBridge\DynamicTags\ClickedPostFieldTag;
+use LoopPopupBridge\Support\AtomicTextBindings;
 use LoopPopupBridge\Support\PopupBindingScanner;
 use LoopPopupBridge\Support\PostPayload;
 
@@ -21,6 +23,8 @@ use LoopPopupBridge\Support\PostPayload;
  *     (window.LoopPopupBridge) with the REST URL and nonce.
  *  3. Renders the full data payload for every trigger on the page inline, so the
  *     frontend never has to fetch anything before the first click.
+ *  4. Restores Clicked Post Field spans in atomic widgets, whose HTML sanitiser
+ *     would otherwise strip their data-lpb-* attributes (see AtomicTextBindings).
  *
  * The data-lpb-post-id attribute is populated from get_the_ID() at render
  * time. Inside an Elementor Loop Grid this correctly returns the post ID of
@@ -40,6 +44,19 @@ final class FrontendManager
     private array $atomic_capture_stack = [];
 
     /**
+     * LIFO stack of atomic widgets bound to Clicked Post Field whose output is
+     * being buffered so their tokens can be swapped back for spans.
+     *
+     * Each entry is the widget instance's spl_object_id() — the same instance is
+     * passed to before_render and after_render, and unlike the element ID it stays
+     * distinct when one loop template renders the same widget many times — and
+     * the output-buffer level the capture opened at.
+     *
+     * @var array<int, array{element: int, level: int}>
+     */
+    private array $text_binding_stack = [];
+
+    /**
      * Every (post, popup) pairing a trigger on this page established.
      *
      * Keyed post ID → set of popup IDs, because the same post can be triggered
@@ -55,6 +72,13 @@ final class FrontendManager
      */
     public function __construct()
     {
+        // Atomic widgets bound to Clicked Post Field: buffer the output so tokens
+        // can be swapped back for spans (see AtomicTextBindings). Opens at 9 and
+        // closes at 11, around the trigger capture's 10 and 10, so a widget that
+        // is both a trigger and a bound field nests its two buffers correctly.
+        add_action('elementor/frontend/before_render', [$this, 'start_text_binding_capture'], 9);
+        add_action('elementor/frontend/widget/after_render', [$this, 'close_text_binding_capture'], 11);
+
         // Fires just before any element renders.
         // – Legacy widgets:  add_render_attribute() on the _wrapper div.
         // – Atomic widgets:  start an output buffer so we can wrap the Twig output.
@@ -199,6 +223,71 @@ final class FrontendManager
             . ' data-lpb-popup-id="' . esc_attr((string) $data['popup_id']) . '"'
             . ' class="lpb-trigger"'
             . '>' . $content . '</div>';
+    }
+
+    // ── Atomic text bindings ──────────────────────────────────────────────────────
+
+    /**
+     * Opens a token capture for an atomic widget bound to Clicked Post Field.
+     *
+     * Everything else is left alone: classic widgets render the span directly,
+     * and an atomic widget without the tag has nothing to restore.
+     *
+     * @param  Element_Base $element  The element about to be rendered.
+     * @return void
+     */
+    public function start_text_binding_capture(Element_Base $element): void
+    {
+        if (!$element instanceof Widget_Base || !method_exists($element, 'get_atomic_setting')) {
+            return;
+        }
+
+        if (!PopupBindingScanner::contains_tag($element->get_settings(), ClickedPostFieldTag::NAME)) {
+            return;
+        }
+
+        ob_start();
+
+        $this->text_binding_stack[] = [
+            'element' => spl_object_id($element),
+            'level'   => ob_get_level(),
+        ];
+
+        AtomicTextBindings::open_capture();
+    }
+
+    /**
+     * Closes the capture start_text_binding_capture() opened for this widget and
+     * echoes its output with every token restored.
+     *
+     * Fires on elementor/frontend/widget/after_render for EVERY widget; returns
+     * immediately unless this widget is the one on top of the stack.
+     *
+     * @param  Element_Base $element  The widget that just finished rendering.
+     * @return void
+     */
+    public function close_text_binding_capture(Element_Base $element): void
+    {
+        $top = end($this->text_binding_stack);
+
+        if (false === $top || $top['element'] !== spl_object_id($element)) {
+            return;
+        }
+
+        array_pop($this->text_binding_stack);
+
+        // A buffer something opened inside ours and never closed is folded into
+        // ours, so ob_get_clean() below reads our own buffer and not someone else's.
+        while (ob_get_level() > $top['level']) {
+            ob_end_flush();
+        }
+
+        // If something closed our buffer early, its tokens are already gone and
+        // there is nothing left to restore — but the capture still has to close.
+        $content = ob_get_level() === $top['level'] ? (string) ob_get_clean() : '';
+
+        // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+        echo AtomicTextBindings::close_capture($content);
     }
 
     // ── Preload payload ───────────────────────────────────────────────────────────

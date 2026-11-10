@@ -3,7 +3,7 @@
 Click any widget inside an Elementor Loop Grid item to open a shared Elementor Pro popup that is automatically populated with data from the post that was clicked.
 
 - **Requires:** WordPress 6.0+, PHP 8.1+, Elementor, Elementor Pro
-- **Tested with:** Elementor 4.2.3, Elementor Pro 4.2.3
+- **Tested with:** Elementor 4.3.5, Elementor Pro 4.3.2
 
 ---
 
@@ -162,6 +162,7 @@ loop-popup-bridge-for-elementor/
 │   ├── REST/
 │   │   └── PostEndpoint.php              GET /wp-json/loop-popup-bridge/v1/post/{id}
 │   ├── Support/
+│   │   ├── AtomicTextBindings.php        Carries Clicked Post Field spans through atomic widgets' HTML sanitiser
 │   │   ├── FieldRegistry.php             Shared field options, ACF discovery, binding helpers, meta allowlist
 │   │   ├── PopupBindingScanner.php       Resolves a popup's bound meta keys from its saved Elementor data
 │   │   └── PostPayload.php               Access checks + the sanitised payload, shared by inline and REST
@@ -319,6 +320,22 @@ Two consequences of Elementor's atomic pipeline the plugin has to accommodate:
 - **The fallback image arrives under a different key.** Elementor resolves a dynamic tag's `MEDIA` control through `Image_Prop_Type` before the tag is constructed, so the tag receives `src`, not `url`. Elementor also merges the control's default over every media value, so `url` is always present and always holds the placeholder — which is why `src` is read first. Legacy media values carry no `src` key and are unaffected.
 - **The rendered `src` is escaped twice.** `atomic-image.html.twig` pipes the URL through `e('full_url')` (`esc_url`, which turns `&` into `&#038;`) and Twig's HTML autoescaping then escapes that entity's own `&`. The browser hands `getAttribute('src')` back as `?lpb-field=meta&#038;lpb-meta-key=…`, so the frontend normalises entity-encoded `&` separators before reading a marker. The legacy Image widget, and `href` markers in both architectures, are unaffected.
 
+### Clicked Post Field in atomic text widgets
+
+**Clicked Post Field** works in an Atomic Heading, Paragraph or Button the same way it does in their classic counterparts: the final HTML carries the same `<span data-lpb-field=…>` placeholder, so the frontend fills it with no special handling.
+
+Getting that span through Elementor takes one extra step. The heading title, paragraph text and button text are `Html_Prop_Type` props, and Elementor's `Render_Props_Resolver` passes every string such a prop resolves to through `Html_Prop_Type::sanitize_allowed_html()`. That is a `wp_kses()` call whose allowlist keeps no attributes on `<span>`, and it runs right after the dynamic tag renders. Without intervention the span reaches the template as a bare `<span>Fallback</span>`. The allowlist is passed to `wp_kses()` as an array, so the `wp_kses_allowed_html` filter never sees it and there is no supported way to widen it.
+
+So the plugin lets Elementor sanitise an inert token instead:
+
+1. On `elementor/frontend/before_render` (priority 9), `FrontendManager` checks each atomic widget's raw settings for a `lpb-clicked-post-field` dynamic prop at any depth (`PopupBindingScanner::contains_tag()`). For a bound widget it opens an output buffer and an `AtomicTextBindings` capture.
+2. While a capture is open, `ClickedPostFieldTag` registers its span and renders a token (`lpbtok` plus 16 hex digits) instead. Letters and digits pass through kses, entity normalisation and every Twig escaper untouched, and Elementor still wraps the token with the tag's **Before**/**After** text, so a paragraph renders `Presented By: lpbtok…`.
+3. On `elementor/frontend/widget/after_render` (priority 11), the buffer is closed and each token is swapped back according to where it landed: the span in text, the attribute-escaped fallback inside a tag (a tag bound to a link or placeholder prop), and the HTML-escaped fallback inside `<textarea>`, `<title>`, `<script>` or `<style>`.
+
+The capture opens at 9 and closes at 11, around the trigger capture's 10, so a widget that is both a trigger and a bound field (such as a clickable heading) nests both buffers correctly and still ends up inside its `data-lpb-trigger` wrapper.
+
+Tokens only exist while a capture is open, so none can reach the classic widget path, REST responses, the editor canvas or markdown rendering. Outside a capture the tag renders its span exactly as before, byte for byte.
+
 ### Atomic Form fields
 
 **Clicked Post Field (Form Text)** works in an Atomic Form, but the marker cannot arrive the way it does in a legacy form, because the atomic field widgets expose different props:
@@ -354,6 +371,13 @@ The Plugins screen also adds a **Check for updates** row action. That action is 
 ---
 
 ## Changelog
+
+### 1.8.1
+- Fixed **Clicked Post Field** not populating in Elementor atomic text widgets (Atomic Heading, Paragraph and Button text). Elementor's atomic HTML sanitiser (`Html_Prop_Type::sanitize_allowed_html()`) strips every attribute from the tag's `<span>`, so the binding rendered as a bare `<span>Fallback</span>` the frontend never found. While a bound atomic widget renders, the tag now emits an inert token that survives sanitisation, and the plugin swaps the real span back in once the widget has rendered. **Before**/**After** text is kept, so `Presented By: <span data-lpb-field="meta" …>` renders in full.
+- A token that lands inside a tag (the field bound to an attribute-style prop) or inside `<textarea>`, `<title>`, `<script>` or `<style>` is replaced with the escaped fallback text, so the markup cannot break.
+- Classic widgets, REST responses, the editor and markdown rendering are unchanged: tokens only exist while a bound atomic widget's output is being buffered. No JavaScript changes.
+- Added `PopupBindingScanner::contains_tag()` and `ClickedPostFieldTag::NAME`.
+- Updated Elementor compatibility metadata through Elementor 4.3.5 and Elementor Pro 4.3.2.
 
 ### 1.8.0
 - The post payload now includes `categories`: an array of the names of the categories assigned to the post. It reaches `lpb:item-selected` listeners as `event.detail.post.categories`, and the REST endpoint returns it too, so items inserted later by infinite scroll or other AJAX carry it as well.

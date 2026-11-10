@@ -360,6 +360,36 @@ final class PopupBindingScanner
     }
 
     /**
+     * True when an atomic widget's raw settings bind the named LPB tag anywhere.
+     *
+     * Uses the same shape match as the binding scan, so a tag bound at any depth
+     * of any widget's prop tree is found. FrontendManager calls this for every
+     * atomic widget it renders, to decide whether that widget's output needs its
+     * Clicked Post Field tokens restored.
+     *
+     * @param mixed  $settings Raw settings, as Element_Base::get_settings() returns them.
+     * @param string $tag_name One of the plugin's own tag names.
+     */
+    public static function contains_tag(mixed $settings, string $tag_name, int $depth = 0): bool
+    {
+        if ($depth > self::MAX_DEPTH || !is_array($settings)) {
+            return false;
+        }
+
+        if (self::is_lpb_dynamic_prop_value($settings)) {
+            return $tag_name === $settings['value']['name'];
+        }
+
+        foreach ($settings as $item) {
+            if (self::contains_tag($item, $tag_name, $depth + 1)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * True when a settings node is an Atomic dynamic PropValue for an LPB tag.
      *
      * Gating on TAG_NAMES is what keeps the walk from resolving every unrelated

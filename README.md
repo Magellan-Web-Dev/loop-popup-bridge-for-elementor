@@ -246,22 +246,8 @@ loop-popup-bridge-for-elementor/
 ├── assets/
 │   └── js/
 │       └── loop-popup-bridge.js          Click handler, REST fetch with cache, popup open, field fill
-├── tests/                                Regression suite; no database or running site required
-│   ├── bootstrap.php                     WordPress + ACF doubles
-│   ├── run-tests.php                     PHP: payload shape, types, allowlist, access checks
-│   ├── dom-shim.js                       Minimal DOM for running the bundle under Node
-│   └── run-js-tests.js                   JS: what lpb:item-selected carries, and when
 └── stubs/                                PHP stubs for Elementor classes (development only)
 ```
-
-### Running the tests
-
-```bash
-php tests/run-tests.php      # 34 cases
-node tests/run-js-tests.js   #  9 cases
-```
-
-Neither needs a database, a running WordPress, or a network. The PHP suite stands up small WordPress and ACF doubles; the JS suite runs the real `loop-popup-bridge.js` inside a minimal DOM and drives it with clicks.
 
 ---
 
@@ -524,7 +510,7 @@ The Plugins screen also adds a **Check for updates** row action. That action is 
 
 **Other**
 
-- Added a regression suite that runs with no database, site or network: `php tests/run-tests.php` and `node tests/run-js-tests.js`.
+- Verified against a regression suite covering payload shape, value types, the allowlist boundary, access checks, and what `lpb:item-selected` carries on each path. The suite is kept outside the plugin, since everything here is installed verbatim into `wp-content/plugins`.
 - `FieldRegistry::get_post_meta_keys()` and `FieldRegistry::is_acf_field()` are new public helpers.
 
 ### 1.8.1

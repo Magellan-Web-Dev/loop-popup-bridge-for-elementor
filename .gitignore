@@ -1,0 +1,6 @@
+# Local regression suite. Kept out of the plugin because everything shipped here
+# is installed verbatim into wp-content/plugins on a live site.
+tests/
+
+# Claude Code working files.
+.claude/

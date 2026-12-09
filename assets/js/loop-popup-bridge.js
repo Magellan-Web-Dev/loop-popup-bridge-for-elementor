@@ -24,6 +24,7 @@
         posts:         {},
         postMetaKeys:  {},
         popupMetaKeys: {},
+        baseFields:    [],
         restUrl:       '',
         nonce:         '',
     };
@@ -31,6 +32,13 @@
     var LPB = window.LoopPopupBridge;
     LPB.postMetaKeys  = LPB.postMetaKeys  || {};
     LPB.popupMetaKeys = LPB.popupMetaKeys || {};
+
+    // PHP assigns the real list (PostPayload::BASE_FIELDS) outside its `||` guard,
+    // so this only matters if the inline script was stripped. An empty list makes
+    // hasCompletePayload() permissive rather than wrong: without knowing the field
+    // set there is nothing to check against, and refusing to announce anything would
+    // be the worse failure.
+    LPB.baseFields = LPB.baseFields || [];
 
     // ── REST fetch with client-side cache ─────────────────────────────────────────
 
@@ -68,6 +76,60 @@
         metaKeys.forEach(function (key) {
             LPB.postMetaKeys[postId][key] = true;
         });
+    }
+
+    /**
+     * True when the cached payload for a post carries every base field.
+     *
+     * The page inlines all of them by default, so this is normally true for every
+     * trigger the page rendered — which is what keeps a click free of network.
+     * It can be false two ways: a site trimmed the inline payload through
+     * `lpb_preload_fields`, or the entry came from somewhere that did not say what
+     * it carried.
+     *
+     * `fields_loaded` is the server's own statement of what it built, which is the
+     * only trustworthy answer: a field can be present and empty (a post with no
+     * excerpt), so presence alone cannot distinguish "built and empty" from "never
+     * built". The hasOwnProperty fallback exists for a payload from before
+     * `fields_loaded` existed — a page served from a full-page cache written by an
+     * older build — where presence is the best available signal.
+     *
+     * @param  {number} postId
+     * @return {boolean}
+     */
+    function hasCompletePayload(postId) {
+        var postData = LPB.posts[postId];
+
+        if (!postData) { return false; }
+
+        var loaded = postData.fields_loaded;
+
+        if (!Array.isArray(loaded)) {
+            return LPB.baseFields.every(function (field) {
+                return Object.prototype.hasOwnProperty.call(postData, field);
+            });
+        }
+
+        return LPB.baseFields.every(function (field) {
+            return loaded.indexOf(field) !== -1;
+        });
+    }
+
+    /**
+     * True when a fetch for this post has to bypass the cache to be worth making.
+     *
+     * The cache index tracks meta keys only, so an entry whose BASE fields were
+     * trimmed still looks satisfied to it — `force` is the only way past that.
+     * Forcing when nothing is cached would be worse than useless: there is no hit
+     * to defeat, and the distinct request key would split the call off whatever
+     * preload is already in flight for the same post, costing a second round-trip
+     * to learn the same thing.
+     *
+     * @param  {number} postId
+     * @return {boolean}
+     */
+    function needsForcedFetch(postId) {
+        return !!LPB.posts[postId] && !hasCompletePayload(postId);
     }
 
     /**
@@ -192,22 +254,49 @@
     /**
      * Folds a fresh response into whatever is already cached for the post.
      *
-     * Values from the newer response win, but a key an earlier response resolved is
-     * never dropped: a request that did not ask for a key says nothing about it, so
-     * a narrow response landing after a wide one must not shrink the cache. Applied
-     * unconditionally (the previous version skipped the merge whenever either side
-     * had no custom_meta, which let such a response downgrade the cache).
+     * Values from the newer response win, but anything an earlier response resolved
+     * is never dropped: a request that did not carry a key or a field says nothing
+     * about it, so a narrow response landing after a wide one must not shrink the
+     * cache. Applied unconditionally (an earlier version skipped the merge whenever
+     * either side had no custom_meta, which let such a response downgrade it).
+     *
+     * Base fields are carried across for the same reason custom meta is. A REST
+     * response always carries all of them, so in practice nothing is rescued here —
+     * but the rule has to hold for the cache to be trustworthy, and the bookkeeping
+     * lists are merged alongside the values so `fields_loaded` keeps describing the
+     * object it is attached to rather than the response it arrived in.
      *
      * @param  {number} postId
      * @param  {Object} data   Parsed REST payload; mutated in place.
      * @return {Object}
      */
     function mergeIntoCachedPost(postId, data) {
-        var cached = LPB.posts[postId] && LPB.posts[postId].custom_meta;
+        var cached = LPB.posts[postId];
 
-        data.custom_meta = Object.assign({}, cached || {}, data.custom_meta || {});
+        data.custom_meta = Object.assign({}, (cached && cached.custom_meta) || {}, data.custom_meta || {});
+
+        if (!cached) { return data; }
+
+        LPB.baseFields.forEach(function (field) {
+            if (
+                !Object.prototype.hasOwnProperty.call(data, field) &&
+                Object.prototype.hasOwnProperty.call(cached, field)
+            ) {
+                data[field] = cached[field];
+            }
+        });
+
+        data.fields_loaded    = mergeKeyLists(cached.fields_loaded, data.fields_loaded);
+        data.meta_keys_loaded = mergeKeyLists(cached.meta_keys_loaded, data.meta_keys_loaded);
 
         return data;
+    }
+
+    /** Union of two string lists, order-stable, tolerant of either being absent. */
+    function mergeKeyLists(a, b) {
+        return normalizeMetaKeys(
+            (Array.isArray(a) ? a : []).concat(Array.isArray(b) ? b : [])
+        );
     }
 
     /**
@@ -1424,16 +1513,17 @@
      *
      * This used to be dispatched at the end of a hydration that had read the real
      * popup DOM, because that was the earliest moment the payload was known to be
-     * complete — before the popup existed, custom_meta was necessarily empty. Now
-     * that the popup's meta keys come from its saved data, completeness can be
-     * established at click time, so the event fires from the click path instead and
-     * arrives before the popup opens rather than after.
+     * complete — before the popup existed, custom_meta was necessarily empty. The
+     * payload no longer depends on the popup at all: the page loads every field a
+     * post has, so completeness is established at click time and the event fires
+     * from the click path, before the popup opens rather than after.
      *
      * Three consequences worth knowing:
      *  - A listener that reaches into the popup DOM must use `elementor/popup/show`
      *    instead; there is nothing to read yet when this fires.
-     *  - `post.custom_meta` carries the union of the keys of every popup this post
-     *    triggers on the page, so it can be wider than any single popup uses.
+     *  - `post.custom_meta` carries every custom field the post has, not the ones
+     *    the popup being opened binds. A listener can read a field no popup
+     *    displays, which is the whole point of it being complete at click time.
      *  - Two rapid clicks on different items now produce two events. Announcing at
      *    click time cannot do otherwise: coalescing them would mean waiting to find
      *    out whether a later click is coming, which is the wait that was removed.
@@ -1479,7 +1569,16 @@
         if (!getReadyPopupContainer(popupId)) { return null; }
 
         hydrationToken   = token;
-        hydrationPromise = fetchPostData(postId, requiredMetaKeys(popupId), popupId).then(function (postData) {
+        hydrationPromise = fetchPostData(
+            postId,
+            requiredMetaKeys(popupId),
+            popupId,
+            // The same rule the click applies. Without it, a trimmed entry would
+            // satisfy this call from cache and the safety-net dispatch below could
+            // announce it — beating the forced request the click started and handing
+            // the listener the incomplete object that request exists to replace.
+            needsForcedFetch(postId)
+        ).then(function (postData) {
             if (!isCurrentSelection(postId, popupId, token)) { return; }
 
             populatePopupFields(popupId, postId);
@@ -1655,23 +1754,34 @@
 
                 // Announce the selection now rather than after the popup opens.
                 //
-                // This became possible once the popup's meta keys stopped depending on
-                // the popup's DOM: the keys come from its saved data, so "is the payload
-                // complete for this popup" is answerable here — which is exactly what
-                // hasCachedMetaKeys() is being asked. Every trigger the page rendered is
-                // preloaded, so this is the path essentially every click takes, and the
-                // event goes out in this frame with nothing to wait for.
-                if (hasCachedMetaKeys(postId, metaKeys)) {
+                // Two things have to be true for that, and both are answerable here
+                // without touching the popup's DOM. The payload has to carry every
+                // base field, which hasCompletePayload() reads off the server's own
+                // `fields_loaded`. And it has to carry every custom field, which is
+                // what hasCachedMetaKeys() checks — a weaker question than it used to
+                // be, now that the page loads every field a post has rather than the
+                // ones a popup binds, but still the question for the keys only the
+                // popup knows about. Every trigger the page rendered satisfies both,
+                // so this is the path essentially every click takes and the event
+                // goes out in this frame with nothing to wait for.
+                if (hasCompletePayload(postId) && hasCachedMetaKeys(postId, metaKeys)) {
                     dispatchSelectionEvent(postId, popupId, token, LPB.posts[postId]);
                     open();
                     return;
                 }
 
-                // Only reachable for a trigger the page did not render — inserted by
-                // AJAX and not yet preloaded. Opening waits on the data here, the way
-                // it always did: a popup that opens before its values arrive shows a
-                // flash of fallbacks, which is worse than opening a moment later.
-                fetchPostData(postId, metaKeys, popupId).then(function (postData) {
+                // Reachable two ways, both of them a payload that is not complete yet:
+                // a trigger the page did not render (inserted by AJAX, its preload
+                // still in flight or never started), or a site that trimmed the inline
+                // payload through lpb_preload_fields. Either way the listener gets the
+                // complete object or no event at all — never a partial one. Opening
+                // waits on the data here, the way it always did: a popup that opens
+                // before its values arrive shows a flash of fallbacks, which is worse
+                // than opening a moment later.
+                //
+                // needsForcedFetch() because the missing piece may be a base field,
+                // which the meta-key index cannot see (see that function).
+                fetchPostData(postId, metaKeys, popupId, needsForcedFetch(postId)).then(function (postData) {
                     if (postData && isCurrentSelection(postId, popupId, token)) {
                         dispatchSelectionEvent(postId, popupId, token, LPB.posts[postId] || postData);
                     }

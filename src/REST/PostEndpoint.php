@@ -28,8 +28,11 @@ use LoopPopupBridge\Support\PostPayload;
  *     – Post must exist and be published.
  *     – Post must not be password-protected.
  *     – Post type must be marked as public.
- *   Custom meta is opt-in: callers pass ?meta_keys=key1,key2 and only keys
- *   explicitly allowed via the lpb_allowed_meta_keys filter are returned.
+ *   Custom meta is never read indiscriminately. The response carries the ACF
+ *   fields that belong to the post plus any key opted in through the
+ *   lpb_allowed_meta_keys filter; raw post meta is never enumerated, so internal
+ *   WordPress and plugin keys cannot be read through this route. ?meta_keys=…
+ *   only widens that set, and every key in it is still subject to the allowlist.
  */
 final class PostEndpoint
 {
@@ -77,7 +80,7 @@ final class PostEndpoint
                         }
                         return array_values(array_filter(array_map('sanitize_key', $v)));
                     },
-                    'description'       => 'Comma-separated list of meta keys to include (subject to server-side allowlist).',
+                    'description'       => 'Comma-separated list of EXTRA meta keys to include on top of the ones the post itself carries (subject to the server-side allowlist).',
                 ],
                 'popup_id'  => [
                     'required'          => false,
@@ -105,6 +108,13 @@ final class PostEndpoint
         // has never opened the popup — and therefore cannot read its DOM — still ask
         // for the right keys. This widens only what is REQUESTED; the allowlist gate
         // on what may actually be returned is untouched.
+        //
+        // Since the payload carries every field the post has, this is no longer how
+        // a popup's ACF values arrive — they are already there. What it still buys
+        // is the keys the post cannot answer for: a binding naming an ACF field from
+        // another post type, or a key nobody allowlisted. Those come back resolved
+        // and empty, so the binding renders its fallback rather than being refetched
+        // on every open.
         $popup_keys = $popup_id > 0 ? PopupBindingScanner::get_meta_keys($popup_id) : [];
 
         if (!empty($popup_keys)) {

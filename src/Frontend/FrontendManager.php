@@ -309,17 +309,22 @@ final class FrontendManager
     /**
      * Renders the complete data payload for every trigger on the page.
      *
-     * This is what makes the preload real. The meta keys a popup binds can only be
-     * read from the popup's own DOM, and Elementor Pro keeps that DOM out of the
-     * page until the popup's first open — so the frontend could never work out what
-     * to ask for ahead of a click, and preloading returned an empty custom_meta
-     * every time. Here the keys come from the popup's saved data instead, and the
-     * values come with them, so LPB.posts is complete before any script runs and
-     * the first click needs no network at all.
+     * This is what makes the preload real: LPB.posts is complete before any script
+     * runs, so the first click needs no network at all.
      *
-     * One entry per post, carrying the union of the keys of every popup that post
-     * triggers. Filling only ever writes bindings that exist in the popup being
+     * One entry per post, carrying every base field and every custom field that
+     * belongs to that post — not the fields some popup happens to bind. A listener
+     * on `lpb:item-selected` reads the payload at click time, with no idea which
+     * popup is about to open, so anything narrower would be a payload with a hole
+     * in it. Filling still only ever writes bindings that exist in the popup being
      * filled, so a payload wider than one popup needs cannot leak into it.
+     *
+     * The popup scan is still run, for two things only: `popupMetaKeys`, which tells
+     * the frontend what a popup needs before it has ever been opened, and the keys a
+     * popup binds that the post itself does not carry — an ACF field belonging to
+     * another post type, a hand-typed key nobody allowlisted. Those resolve to an
+     * empty value, which is what lets the binding render its fallback instead of
+     * being treated as never-loaded and refetched on every open.
      *
      * @return void
      */
@@ -385,41 +390,54 @@ final class FrontendManager
     /**
      * Decides which base fields to inline for one post.
      *
-     * Everything cheap is always included. Only `content` is gated, because only
-     * `content` is expensive: it runs the whole the_content filter chain, and on an
-     * Elementor-built post that means rendering a document — around 20 ms and 174 KB
-     * apiece. Every other base field together comes to roughly 950 bytes per entry,
-     * so gating them would save nothing worth the risk.
+     * Every base field, `content` included. The payload a listener receives has to
+     * be the complete one — it is read at click time, by code that has no idea
+     * which fields the popup happens to bind — so inlining anything less would mean
+     * either a network round-trip before the event could fire or an event carrying
+     * a hole. `content` used to be gated on a popup actually binding it; that gate
+     * is gone, because what a popup binds no longer decides what a listener reads.
      *
-     * And the risk is real: the fill functions read fields they were not bound to.
+     * That is a real cost and it is worth stating plainly: `content` runs the whole
+     * the_content filter chain, and on an Elementor-built post that means rendering
+     * a document — around 20 ms and 174 KB apiece, against roughly 950 bytes for
+     * every other base field together. On a page of twenty Elementor-built loop
+     * items that is the difference between a page and a download.
+     *
+     * `lpb_preload_fields` is the lever for sites where that trade is wrong. A field
+     * dropped there is not lost: the entry is marked incomplete through
+     * `fields_loaded`, and the frontend fetches the full payload from REST before
+     * announcing the selection. So trimming costs one request on the first click of
+     * a post — a page-weight choice, never a correctness one.
+     *
+     * Note that the fill functions read fields they were not bound to:
      * fillImageBinding() and fillPermalinkField() both fall back to postData.title
-     * for alt text and link text, so dropping `title` because no binding names it
-     * would quietly break image alt text on popups that never mention the title.
+     * for alt text and link text. Trimming `title` is therefore a worse idea than it
+     * looks, even though the refetch covers it.
      *
-     * @param  string[] $bound_fields Base fields the page's popups actually bind.
+     * @param  string[] $bound_fields Base fields the page's popups actually bind;
+     *                                passed to the filter as context, no longer used
+     *                                to decide anything here.
      * @return string[]
      */
     private function resolve_preload_fields(int $post_id, array $bound_fields): array
     {
-        $fields = array_values(array_diff(PostPayload::BASE_FIELDS, ['content']));
-
-        if (in_array('content', $bound_fields, true)) {
-            $fields[] = 'content';
-        }
+        $fields = PostPayload::BASE_FIELDS;
 
         /**
          * Filters the base fields rendered into the page for a post.
          *
          * The escape hatch for sites whose loop posts are themselves built with
-         * Elementor, where even a correctly scoped `content` is heavy. A field
-         * dropped here is not lost: the frontend treats a field missing from the
-         * payload as unknown and fetches it from the REST endpoint when a binding
-         * needs it.
+         * Elementor, where `content` is heavy enough to dominate the page. A field
+         * dropped here is fetched from the REST endpoint before the selection event
+         * fires, so the only thing trimming costs is that request.
          *
-         * @param string[] $fields  Base field names to inline.
-         * @param int      $post_id The post being rendered.
+         * @param string[] $fields       Base field names to inline.
+         * @param int      $post_id      The post being rendered.
+         * @param string[] $bound_fields Base fields the page's popups bind, as
+         *                               resolved from their saved data. Context for
+         *                               a site that wants to trim everything else.
          */
-        $fields = (array) apply_filters('lpb_preload_fields', $fields, $post_id);
+        $fields = (array) apply_filters('lpb_preload_fields', $fields, $post_id, $bound_fields);
 
         return array_values(array_intersect(PostPayload::BASE_FIELDS, $fields));
     }
@@ -462,6 +480,10 @@ final class FrontendManager
      *                    { [popupId]: [key, …] }. This is what lets the frontend
      *                    know what a popup needs before that popup has ever been
      *                    opened, which is impossible to read from the DOM.
+     *   baseFields     — the canonical base field list (PostPayload::BASE_FIELDS).
+     *                    The frontend compares it against a payload's `fields_loaded`
+     *                    to decide whether that payload is complete enough to
+     *                    announce, which it cannot do without knowing the full set.
      *   restUrl        — base URL of the custom REST endpoint
      *   nonce          — wp_rest nonce for authenticated REST requests
      *
@@ -488,9 +510,16 @@ final class FrontendManager
         wp_add_inline_script(
             'loop-popup-bridge',
             sprintf(
-                'window.LoopPopupBridge = window.LoopPopupBridge || { activePostId: null, activePopupId: null, posts: {}, postMetaKeys: {}, popupMetaKeys: {}, restUrl: %s, nonce: %s };',
+                'window.LoopPopupBridge = window.LoopPopupBridge || { activePostId: null, activePopupId: null,'
+                . ' posts: {}, postMetaKeys: {}, popupMetaKeys: {}, baseFields: [], restUrl: %1$s, nonce: %2$s };'
+                // Assigned outside the `||` guard so it is set even when something
+                // else created the shell first: the completeness check is only as
+                // good as this list, and a stale or missing one would have the
+                // frontend call a trimmed payload complete.
+                . 'window.LoopPopupBridge.baseFields = %3$s;',
                 wp_json_encode(rest_url('loop-popup-bridge/v1/post/')),
-                wp_json_encode(wp_create_nonce('wp_rest'))
+                wp_json_encode(wp_create_nonce('wp_rest')),
+                wp_json_encode(PostPayload::BASE_FIELDS)
             ),
             'before'
         );

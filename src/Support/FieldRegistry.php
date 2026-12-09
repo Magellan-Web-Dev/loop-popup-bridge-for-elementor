@@ -36,6 +36,23 @@ final class FieldRegistry
     /** @var array<string, array{label: string, location_label: string, type: string}>|null */
     private static ?array $acf_field_data_cache = null;
 
+    /**
+     * Per-request memo of the complete meta-key set for a post.
+     *
+     * @var array<int, string[]>
+     */
+    private static array $post_meta_keys_cache = [];
+
+    /**
+     * Every TOP-LEVEL ACF field name registered anywhere, as a lookup set.
+     *
+     * Deliberately excludes sub-fields: a repeater's rows live inside the parent's
+     * value, so a sub-field name is never a meta key of its own on the post.
+     *
+     * @var array<string, true>|null
+     */
+    private static ?array $acf_top_level_names_cache = null;
+
     // ── Public option builders ────────────────────────────────────────────────────
 
     /**
@@ -85,8 +102,7 @@ final class FieldRegistry
         ];
 
         $acf_data    = self::get_acf_field_data();
-        $manual_keys = array_map('sanitize_key', (array) apply_filters('lpb_allowed_meta_keys', []));
-        $manual_keys = array_values(array_filter($manual_keys, static fn(string $k): bool => '' !== $k));
+        $manual_keys = self::get_manual_meta_keys();
         $seen        = [];
 
         if (!empty($manual_keys)) {
@@ -360,6 +376,13 @@ final class FieldRegistry
     /**
      * Returns the server-side allowlisted custom field keys.
      *
+     * This is the gate on what a CALLER may ask for by name — the REST
+     * `meta_keys` parameter, and the keys a popup's bindings resolve to. It is
+     * deliberately wider than the per-post set below: it carries every ACF field
+     * name registered anywhere, sub-fields included, because a binding is free to
+     * name one and the honest answer for a key that holds nothing is an empty
+     * value rather than a refusal.
+     *
      * Registered ACF fields are automatically included so they work in the REST
      * endpoint without requiring manual filter configuration.
      *
@@ -367,15 +390,182 @@ final class FieldRegistry
      */
     public static function get_allowed_meta_keys(): array
     {
-        $keys = (array) apply_filters('lpb_allowed_meta_keys', []);
-        $keys = array_merge($keys, array_keys(self::get_acf_field_data()));
-        $keys = array_map('sanitize_key', $keys);
-        $keys = array_filter($keys, static fn(string $key): bool => '' !== $key);
+        $keys = array_merge(self::get_manual_meta_keys(), array_keys(self::get_acf_field_data()));
 
-        return array_values(array_unique($keys));
+        return self::clean_keys($keys);
+    }
+
+    /**
+     * Returns every custom field key that belongs to one post.
+     *
+     * This is what makes the payload complete without anything having to ask. It
+     * is resolved from the post itself — the ACF field groups whose location rules
+     * match it, plus whatever ACF has actually stored on it — and never from a
+     * popup's bindings, so a listener can read a field no popup displays.
+     *
+     * Two sources, because neither alone is enough:
+     *   1. Fields of every group that matches this post. Catches a field that has
+     *      never been saved, so its key is present (empty) rather than missing, and
+     *      the payload shape stays the same for every post of a type.
+     *   2. Fields ACF has a stored value for. Catches a field whose group no longer
+     *      matches — the value is still on the post and still worth returning.
+     *
+     * Intersecting (2) with the registered top-level names drops the per-row meta
+     * ACF writes for repeater and flexible-content sub-fields
+     * (`dates_0_start_date`), which are reachable through their parent's value and
+     * would otherwise flood `custom_meta` with keys nothing can use.
+     *
+     * Manually allowlisted keys are included for every post. They are an explicit
+     * per-site opt-in, which is the only way a non-ACF key gets here: nothing
+     * enumerates raw post meta, so internal WordPress and plugin keys stay out.
+     *
+     * @return string[]
+     */
+    public static function get_post_meta_keys(int $post_id): array
+    {
+        if (isset(self::$post_meta_keys_cache[$post_id])) {
+            return self::$post_meta_keys_cache[$post_id];
+        }
+
+        $keys = self::clean_keys(array_merge(
+            self::get_manual_meta_keys(),
+            self::get_post_acf_field_names($post_id)
+        ));
+
+        /**
+         * Filters the complete custom field key set returned for one post.
+         *
+         * The lever for page weight: every key here is read and serialised into
+         * the page for every trigger. A site with large ACF fields that no
+         * listener reads can trim them, and a site whose values live outside ACF
+         * can add keys — subject to the same allowlist as everything else.
+         *
+         * @param string[] $keys    Keys resolved from the post.
+         * @param int      $post_id The post being described.
+         */
+        $keys = self::clean_keys((array) apply_filters('lpb_post_meta_keys', $keys, $post_id));
+
+        return self::$post_meta_keys_cache[$post_id] = $keys;
+    }
+
+    /**
+     * True when the key names a field registered with ACF.
+     *
+     * Lets a caller skip ACF's formatting path for a key ACF has never heard of,
+     * which is every manually allowlisted key.
+     */
+    public static function is_acf_field(string $key): bool
+    {
+        $key = sanitize_key($key);
+
+        return '' !== $key && isset(self::get_acf_field_data()[$key]);
     }
 
     // ── Private helpers ───────────────────────────────────────────────────────────
+
+    /**
+     * sanitize_key + drop empties + dedupe, reindexed.
+     *
+     * @param  array<int, mixed> $keys
+     * @return string[]
+     */
+    private static function clean_keys(array $keys): array
+    {
+        return array_values(array_unique(array_filter(
+            array_map('sanitize_key', $keys),
+            static fn(string $key): bool => '' !== $key
+        )));
+    }
+
+    /**
+     * The keys a site opted in by hand through `lpb_allowed_meta_keys`.
+     *
+     * @return string[]
+     */
+    private static function get_manual_meta_keys(): array
+    {
+        return self::clean_keys((array) apply_filters('lpb_allowed_meta_keys', []));
+    }
+
+    /**
+     * Resolves the top-level ACF field names that belong to one post.
+     *
+     * See get_post_meta_keys() for why both sources are consulted.
+     *
+     * @return string[]
+     */
+    private static function get_post_acf_field_names(int $post_id): array
+    {
+        if ($post_id <= 0 || !function_exists('acf_get_field_groups') || !function_exists('acf_get_fields')) {
+            return [];
+        }
+
+        $names = [];
+
+        // Groups whose location rules match this post. ACF resolves the rules
+        // against the ID, so a group scoped to one post type, template or taxonomy
+        // term only contributes where it actually applies.
+        foreach ((array) acf_get_field_groups(['post_id' => $post_id]) as $group) {
+            foreach ((array) acf_get_fields($group) as $field) {
+                $name = sanitize_key((string) ($field['name'] ?? ''));
+
+                if ('' !== $name) {
+                    $names[$name] = true;
+                }
+            }
+        }
+
+        // Anything ACF has a value stored for, whether or not a group still matches.
+        // $format_value and $load_value are both false: only the key list is wanted
+        // here, and the values are read one by one later through the same path every
+        // other caller uses.
+        if (function_exists('get_field_objects')) {
+            $top_level = self::get_acf_top_level_field_names();
+            $objects   = get_field_objects($post_id, false, false);
+
+            if (is_array($objects)) {
+                foreach (array_keys($objects) as $raw_name) {
+                    $name = sanitize_key((string) $raw_name);
+
+                    if ('' !== $name && isset($top_level[$name])) {
+                        $names[$name] = true;
+                    }
+                }
+            }
+        }
+
+        return array_keys($names);
+    }
+
+    /**
+     * Every top-level ACF field name registered anywhere, as a lookup set.
+     *
+     * Cached for the lifetime of the request.
+     *
+     * @return array<string, true>
+     */
+    private static function get_acf_top_level_field_names(): array
+    {
+        if (null !== self::$acf_top_level_names_cache) {
+            return self::$acf_top_level_names_cache;
+        }
+
+        $names = [];
+
+        if (function_exists('acf_get_field_groups') && function_exists('acf_get_fields')) {
+            foreach ((array) acf_get_field_groups() as $group) {
+                foreach ((array) acf_get_fields($group) as $field) {
+                    $name = sanitize_key((string) ($field['name'] ?? ''));
+
+                    if ('' !== $name) {
+                        $names[$name] = true;
+                    }
+                }
+            }
+        }
+
+        return self::$acf_top_level_names_cache = $names;
+    }
 
     /**
      * Appends allowlisted custom fields, ACF fields, and a manual custom-key
@@ -387,8 +577,7 @@ final class FieldRegistry
     private static function append_meta_options(array $options): array
     {
         $acf_data    = self::get_acf_field_data();
-        $manual_keys = array_map('sanitize_key', (array) apply_filters('lpb_allowed_meta_keys', []));
-        $manual_keys = array_values(array_filter($manual_keys, static fn(string $k): bool => '' !== $k));
+        $manual_keys = self::get_manual_meta_keys();
         $seen        = [];
 
         foreach ($manual_keys as $key) {

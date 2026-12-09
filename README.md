@@ -11,6 +11,8 @@ Click any widget inside an Elementor Loop Grid item to open a shared Elementor P
 
 Elementor's Loop Grid widget repeats a template for every post in a query. The Loop Popup Bridge lets you turn any widget inside that template into a clickable trigger that opens a single shared popup and fills it with data specific to the post that was clicked — title, excerpt, featured image, permalink, custom fields, and more — without duplicating popups or touching Elementor core.
 
+Every trigger also announces itself as `lpb:item-selected`, carrying the clicked post's **complete** data — every base field and every ACF field the post has, whether or not the popup displays them. See [The `lpb:item-selected` Event](#the-lpbitem-selected-event).
+
 ---
 
 ## Requirements
@@ -60,13 +62,22 @@ ACF fields are discovered automatically and grouped in the dynamic tag controls 
 
 ### 3. Click → Populate → Open
 
-Post data is **always preloaded**, for every trigger, with no setting to configure. On page render, PHP works out which meta keys each popup binds by reading that popup's saved Elementor data, then prints the complete payload for every trigger into the footer:
+Post data is **always preloaded**, for every trigger, with no setting to configure. On page render, PHP builds the complete payload for every post a trigger points at and prints it into the footer:
 
 ```js
 window.LoopPopupBridge.posts          // { [postId]: postData }  — full, including custom_meta
 window.LoopPopupBridge.postMetaKeys   // { [postId]: { [key]: true } }  — what has been resolved
 window.LoopPopupBridge.popupMetaKeys  // { [popupId]: [key, …] }  — what each popup binds
+window.LoopPopupBridge.baseFields     // the canonical base field list, for the completeness check
 ```
+
+**Complete means complete.** The payload is not assembled from what the popup binds. It carries every base field — `title`, `excerpt`, `content`, `permalink`, `featured_image`, `featured_image_alt`, `post_type`, `date`, `modified`, `categories` — and every custom field that belongs to the post, resolved from the post itself:
+
+- every ACF field in a field group whose location rules match the post, **saved or not** (an unsaved field is present and empty, so the payload shape is the same for every post of a type);
+- every ACF field ACF has a value stored for, even if its group no longer matches the post;
+- every key opted in through `lpb_allowed_meta_keys`.
+
+Nothing enumerates raw post meta, so internal WordPress and plugin keys (`_edit_lock`, `_elementor_data`, `_thumbnail_id`, …) are never exposed. Repeater and flexible-content **sub-fields** are reachable through their parent's value and are not hoisted into `custom_meta` as keys of their own.
 
 So when a visitor clicks a trigger widget:
 
@@ -77,9 +88,12 @@ So when a visitor clicks a trigger widget:
 
 The REST endpoint is only reached for a trigger the page could not know about at render time — one inserted afterwards by Loop Grid infinite scroll or other AJAX. Those are preloaded too, by a `MutationObserver` that requests them as they appear.
 
-**Why the server has to resolve the meta keys.** Elementor Pro removes a popup's document from the page on init and keeps it as an HTML string until the popup's first open. Nothing client-side can read a popup's bindings before then — which is why preloading used to fetch every post with an empty `custom_meta` and only fill it in after a click. Reading the popup's saved data server-side is the only place that answer exists ahead of the first open.
+**What the popup scan is still for.** Elementor Pro removes a popup's document from the page on init and keeps it as an HTML string until the popup's first open, so nothing client-side can read a popup's bindings before then. The plugin reads them from the popup's saved Elementor data instead. That used to be how a popup's ACF values got into the payload; it no longer is — the values are already there. Two things still depend on it:
 
-**Two blind spots**, both of which degrade to the old behaviour rather than breaking: bindings that live in another document the scan cannot follow (global widgets, shortcode-rendered templates — plain **Template** widgets *are* followed), and keys injected at runtime by third-party code. The popup-show pass still reads the real DOM and fills anything missed a moment later. Use `lpb_popup_meta_keys` to have such keys preloaded anyway:
+- `popupMetaKeys`, which tells the frontend what a popup needs before it has ever been opened;
+- the keys a popup binds that the post itself does not carry — an ACF field belonging to a *different* post type, or a key typed by hand that nobody allowlisted. Those resolve to an empty value, which is what lets the binding render its configured fallback instead of being treated as never-loaded and refetched on every open.
+
+**Two blind spots**, both of which degrade gracefully: bindings that live in another document the scan cannot follow (global widgets, shortcode-rendered templates — plain **Template** widgets *are* followed), and keys injected at runtime by third-party code. The popup-show pass still reads the real DOM and fills anything missed a moment later. Use `lpb_popup_meta_keys` to have such keys preloaded anyway:
 
 ```php
 add_filter('lpb_popup_meta_keys', function (array $keys, int $popup_id): array {
@@ -90,20 +104,51 @@ add_filter('lpb_popup_meta_keys', function (array $keys, int $popup_id): array {
 }, 10, 2);
 ```
 
-**Page weight.** The payload is in the HTML, so its size is the page's size. `content` dominates it — it runs the whole `the_content` filter chain, which on an Elementor-built post means rendering a document, and it is the only field big enough to matter. Every other base field together comes to roughly 950 bytes per entry.
+### Page weight
 
-So `content` is inlined **only when a popup actually binds the Content field**, determined by the same scan that resolves the meta keys. A popup that never uses it costs nothing. Where the loop posts are themselves built with Elementor, even a correctly scoped `content` is heavy (~20 ms and ~174 KB each) — trim it:
+The payload is in the HTML, so its size is the page's size — and completeness costs more than a binding-driven payload did. Budget for it.
+
+**`content` dominates.** It runs the whole `the_content` filter chain, which on an Elementor-built post means rendering a document: roughly **20 ms and 174 KB per entry**. Every other base field together comes to about 950 bytes. Before 1.9.0 it was inlined only when a popup bound the Content field; now it is always inlined, because a listener reads the payload at click time with no idea which popup is about to open.
+
+On a loop of twenty Elementor-built posts that is around 3.5 MB of HTML and ~400 ms of render. If your loop posts are plain (no Elementor document behind them), `content` is a few KB and this is a non-issue.
+
+**ACF fields are the second line item.** Every field on the post is read and serialised, including ones nothing displays. A wysiwyg field or a long repeater is the one to watch; a dozen ordinary text, date and URL fields are noise next to `content`.
+
+**`lpb_preload_fields` is the lever.** Trim what the page inlines:
 
 ```php
+// Drop content from the page; it is still fetched on demand.
 add_filter('lpb_preload_fields', fn(array $fields, int $post_id): array
     => array_diff($fields, ['content']), 10, 2);
 ```
 
-Trimming is safe. A field missing from the payload is treated as *unknown* rather than empty, so the binding is left alone and the frontend fetches the field from the REST endpoint when a popup that needs it opens — the same "unknown is not empty" rule that governs meta keys. The cost of trimming is one request on first open, not a broken binding. `id`, `custom_meta` and `meta_keys_loaded` are structural and are always present.
+Trimming stays **safe**, and the guarantee is stronger than it used to be. A trimmed entry reports what it carries in `fields_loaded`, the frontend sees it is incomplete, and it fetches the full payload from REST **before** dispatching `lpb:item-selected`. So a listener never receives a partial object — the cost of trimming is one request on the first click of a post, not a hole in the event.
 
-`lpb_popup_fields` is the matching hook on the other side: it adjusts which base fields a *popup* is considered to bind, for bindings the scan cannot see.
+**`lpb_post_meta_keys` is the matching lever for custom fields:**
 
-**Full-page caches** now serve the preloaded data along with the page, so it goes stale like any other cached markup. Purging on post save — which most caching plugins do by default — covers the normal case.
+```php
+// Keep the payload to the fields anything actually reads.
+add_filter('lpb_post_meta_keys', function (array $keys, int $post_id): array {
+    return array_values(array_intersect($keys, [
+        'event_date',
+        'external_registration_url_link',
+    ]));
+}, 10, 2);
+```
+
+Unlike base fields, a key dropped here is **not** fetched back on demand — the frontend has no way to know it was meant to exist. Drop only keys nothing reads.
+
+`id`, `custom_meta`, `meta_keys_loaded` and `fields_loaded` are structural and are always present. `lpb_popup_fields` still adjusts which base fields a *popup* is considered to bind, which now only reaches `lpb_preload_fields` as context.
+
+### Cache refresh after deploying 1.9.0
+
+The payload is part of the cached HTML, so an upgrade does not reach pages already in a full-page cache. After deploying:
+
+1. **Purge the full-page cache.** Until you do, cached pages keep serving the old, narrower payload. Nothing breaks — a pre-1.9.0 entry has no `fields_loaded`, so the frontend falls back to judging it on which fields are present — but `custom_meta` stays as narrow as the popup bindings made it, which is the behaviour you upgraded to get rid of.
+2. **No action needed for the popup scan.** Its transient (`lpb_popup_meta_keys`) is stamped with the plugin version, so 1.9.0 re-scans on its own.
+3. **Clear Elementor's element cache** if it is on (Elementor → Tools → Regenerate CSS & Data, or `Plugin::$instance->files_manager->clear_cache()`), since trigger markup is rendered through it.
+
+Ordinary post-save purging covers everything after that — most caching plugins do it by default.
 
 ---
 
@@ -124,14 +169,43 @@ document.addEventListener('lpb:item-selected', function (event) {
 
 `post.categories` is always an array of category names (HTML-escaped, like every other string in the payload). It is `[]` when the post has no categories or its post type does not use the `category` taxonomy.
 
-It fires roughly two animation frames after the click, **before the popup opens**, with `custom_meta` already complete. Two frames because the click animation is allowed to paint first — a slow listener slows the event, never the animation.
+It fires roughly two animation frames after the click, **before the popup opens**, with the payload already complete. Two frames because the click animation is allowed to paint first — a slow listener slows the event, never the animation.
+
+### `post.custom_meta` carries every field the post has
+
+Not the fields the popup binds. A listener can read a field no popup displays, and **no hidden widget is needed to make a value available**:
+
+```js
+document.addEventListener('lpb:item-selected', function (event) {
+    // Present whether or not any popup binds it.
+    var url = event.detail.post.custom_meta.external_registration_url_link || '';
+
+    if (url) {
+        window.open(url, '_blank');
+    }
+});
+```
+
+Values keep their PHP types, so the usual JavaScript idioms behave:
+
+| ACF field type | Arrives as |
+| --- | --- |
+| text, textarea, url, email, date, wysiwyg | string (HTML-safe; wysiwyg markup preserved) |
+| number, range | number — a `0` is a number, not `""` |
+| true/false | boolean — an unchecked box is `false`, not `""` |
+| select, checkbox, repeater, flexible content, group, google map, image/file array | array or object, nested as ACF returns it |
+| post object, relationship | `{ id, title, permalink }`, or a list of them |
+| taxonomy (object) | `{ id, name, slug, taxonomy, permalink }` |
+| user | `{ id, display_name }` — public identity only, never the address |
+
+A field with no value is **present and empty**, not missing, so `custom_meta.some_field` is safe to read without guarding. A post whose type has no ACF fields gets `custom_meta: {}`.
+
+Repeater and flexible-content **sub-fields** live inside their parent's value (`post.custom_meta.agenda[0].topic`), not as top-level keys.
 
 > **Changed behaviour.** This event used to fire *after* the popup had opened and been filled, because before the popup existed its meta keys were unknowable and the payload would have been incomplete. It now fires from the click instead.
 >
 > - A listener that only reads `event.detail` needs no change, and gets its data sooner.
 > - **A listener that reaches into the popup DOM must move to `elementor/popup/show`** — there is nothing to read when this fires.
-
-`post.custom_meta` carries the union of the keys of every popup that post triggers on the page, so it can be wider than the popup being opened actually uses.
 
 Exactly one event is dispatched **per click**. Note the shift: when the event fired after popup-open, two rapid clicks on different items produced a single event for the item that won. Announcing at click time cannot coalesce that way — doing so would mean waiting to find out whether a later click is coming, which is the wait that was removed. So two rapid clicks now yield two events. If your listener counts selections, de-duplicate on `postId`.
 
@@ -163,7 +237,8 @@ loop-popup-bridge-for-elementor/
 │   │   └── PostEndpoint.php              GET /wp-json/loop-popup-bridge/v1/post/{id}
 │   ├── Support/
 │   │   ├── AtomicTextBindings.php        Carries Clicked Post Field spans through atomic widgets' HTML sanitiser
-│   │   ├── FieldRegistry.php             Shared field options, ACF discovery, binding helpers, meta allowlist
+│   │   ├── FieldRegistry.php             Shared field options, ACF discovery, binding helpers, meta allowlist,
+│   │   │                                 and the per-post key set that makes the payload complete
 │   │   ├── PopupBindingScanner.php       Resolves a popup's bound meta keys from its saved Elementor data
 │   │   └── PostPayload.php               Access checks + the sanitised payload, shared by inline and REST
 │   └── Updates/
@@ -171,8 +246,22 @@ loop-popup-bridge-for-elementor/
 ├── assets/
 │   └── js/
 │       └── loop-popup-bridge.js          Click handler, REST fetch with cache, popup open, field fill
+├── tests/                                Regression suite; no database or running site required
+│   ├── bootstrap.php                     WordPress + ACF doubles
+│   ├── run-tests.php                     PHP: payload shape, types, allowlist, access checks
+│   ├── dom-shim.js                       Minimal DOM for running the bundle under Node
+│   └── run-js-tests.js                   JS: what lpb:item-selected carries, and when
 └── stubs/                                PHP stubs for Elementor classes (development only)
 ```
+
+### Running the tests
+
+```bash
+php tests/run-tests.php      # 34 cases
+node tests/run-js-tests.js   #  9 cases
+```
+
+Neither needs a database, a running WordPress, or a network. The PHP suite stands up small WordPress and ACF doubles; the JS suite runs the real `loop-popup-bridge.js` inside a minimal DOM and drives it with clicks.
 
 ---
 
@@ -199,8 +288,9 @@ Most page loads never touch this route — the payload is rendered inline. It se
 
 - **Authentication:** None required. This is a public read-only endpoint for publicly available content.
 - **Access checks:** The post must exist, have `publish` status, not be password-protected, and belong to a public post type.
-- **Custom meta:** Callers request specific keys with `?meta_keys=key1,key2`. The endpoint returns only requested keys that are allowlisted server-side.
-- **Popup resolution:** `?popup_id=123` adds whatever meta keys that popup binds, resolved from its saved Elementor data. This lets a caller that has never opened the popup still ask for the right keys. Only an `elementor_library` post whose template type is `popup` is accepted; anything else resolves to no keys. This widens what is *requested* — the allowlist gate on what may be *returned* is unaffected.
+- **Custom meta:** The response always carries every custom field the post has — every ACF field that belongs to it, plus anything opted in through `lpb_allowed_meta_keys`. `?meta_keys=key1,key2` only *widens* that set; it is not how a post's own fields arrive, and every key in it is still subject to the allowlist. Raw post meta is never enumerated, so internal WordPress and plugin keys cannot be read through this route.
+- **Base fields:** Always all of them, `content` included, so a REST response can serve as the frontend's fallback for anything a trimmed inline payload left out.
+- **Popup resolution:** `?popup_id=123` adds whatever meta keys that popup binds, resolved from its saved Elementor data. Since the post's own fields are already included, what this still buys is the keys the post *cannot* answer for — an ACF field from another post type, a key nobody allowlisted — which come back resolved and empty so the binding renders its fallback. Only an `elementor_library` post whose template type is `popup` is accepted; anything else resolves to no keys.
 - **ACF fields:** Registered ACF fields are automatically included in the allowlist so popup bindings work without extra configuration.
 - **Manual meta keys:** Non-ACF keys must be added through the `lpb_allowed_meta_keys` filter.
 
@@ -220,15 +310,31 @@ Most page loads never touch this route — the payload is rendered inline. It se
   "featured_image_alt": "Hero image alt text",
   "categories": ["News", "Events"],
   "custom_meta": {
-    "event_date": "2025-06-01"
+    "event_date": "2025-06-01",
+    "external_registration_url_link": "https://tickets.example.com/evt/42",
+    "seats_remaining": 0,
+    "is_virtual": false,
+    "agenda": [
+      { "start_time": "18:00", "topic": "Doors open" }
+    ]
   },
-  "meta_keys_loaded": ["event_date"],
+  "meta_keys_loaded": [
+    "event_date", "external_registration_url_link",
+    "seats_remaining", "is_virtual", "agenda"
+  ],
+  "fields_loaded": [
+    "title", "excerpt", "content", "permalink", "featured_image",
+    "featured_image_alt", "post_type", "date", "modified", "categories"
+  ],
   "popup_meta_keys": ["event_date"]
 }
 ```
 
-- `meta_keys_loaded` — every key this response resolved, **before** the allowlist. A key listed here with no entry in `custom_meta` was asked for and came back empty, which is different from never having been asked: the frontend renders the binding's configured fallback rather than waiting for data that will never arrive.
-- `popup_meta_keys` — present only when `popup_id` was passed. Just that popup's own bindings, which is narrower than `meta_keys_loaded` whenever the request also carried keys for something else.
+Note that `custom_meta` holds `external_registration_url_link`, `seats_remaining`, `is_virtual` and `agenda` even though the popup binds only `event_date`.
+
+- `meta_keys_loaded` — every key this response resolved: the post's own fields plus anything the caller asked for, **before** the allowlist. A key listed here with no entry in `custom_meta` was asked for and came back empty, which is different from never having been asked: the frontend renders the binding's configured fallback rather than waiting for data that will never arrive.
+- `fields_loaded` — the base fields this payload actually built. Always the full list from REST; an inline payload trimmed with `lpb_preload_fields` reports less, which is how the frontend knows to fetch before announcing the selection.
+- `popup_meta_keys` — present only when `popup_id` was passed. Just that popup's own bindings, which is narrower than `meta_keys_loaded`.
 
 **Exposing manual custom meta fields:**
 
@@ -240,7 +346,12 @@ add_filter('lpb_allowed_meta_keys', function (array $keys): array {
 });
 ```
 
-Because registered ACF fields are automatically allowlisted, any visitor who can reach the endpoint and knows a field key can request that field for published posts. Do not store sensitive public-post data in ACF fields that this plugin should expose.
+**Treat every ACF field on a public post as public.** Registered ACF fields are automatically allowlisted, and since 1.9.0 they are returned whether or not anything asks for them — so a visitor who can reach the endpoint receives every ACF field of a published post without needing to know any field key. Do not store internal notes, costs, contact details or anything else non-public in ACF fields on a public post type. Where such a field already exists, drop it with `lpb_post_meta_keys`:
+
+```php
+add_filter('lpb_post_meta_keys', fn(array $keys, int $post_id): array
+    => array_values(array_diff($keys, ['internal_notes', 'commission_rate'])), 10, 2);
+```
 
 ---
 
@@ -277,7 +388,12 @@ Only `'email'`, `'phone'`, and `''` (ordinary URL) are accepted; anything else i
 
 ## Preloading
 
-When **Preload Post Data** is enabled on a trigger widget, the plugin fetches that post's data as soon as the page loads. This eliminates the network delay on the first click and is recommended for above-the-fold loop items.
+Preloading is unconditional and has no setting — the **Preload Post Data** toggle described by older versions of this file no longer exists (see [Controls Reference](#advanced-tab--loop-popup-bridge)).
+
+- **Triggers the page rendered** have their complete payload printed into the footer by PHP, so the first click costs no network request at all.
+- **Triggers added afterwards** — Loop Grid infinite scroll, any other AJAX — are picked up by a `MutationObserver` and preloaded from the REST endpoint as they appear. If a visitor clicks one before its request lands, the click joins that request and the event fires when it resolves; the popup opens after, so it never shows a flash of fallbacks.
+
+Either way `lpb:item-selected` fires with a complete payload or not at all.
 
 ---
 
@@ -371,6 +487,45 @@ The Plugins screen also adds a **Check for updates** row action. That action is 
 ---
 
 ## Changelog
+
+### 1.9.0
+
+**The `lpb:item-selected` payload is now complete, and popup bindings no longer decide what it contains.**
+
+- `event.detail.post.custom_meta` carries **every ACF field that belongs to the clicked post**, whether or not any popup binds it. Reading a field the popup does not display no longer requires a hidden widget bound to it:
+
+  ```js
+  // Works with no popup binding and no hidden widget.
+  e.detail.post.custom_meta.external_registration_url_link
+  ```
+
+- The payload also carries **every base field, `content` included**. It used to be inlined only when a popup bound the Content field.
+- The key set is resolved from the post, not from a popup: ACF field groups whose location rules match the post (saved or not — an unsaved field is present and empty), plus anything ACF has a value stored for, plus keys opted in through `lpb_allowed_meta_keys`. Raw post meta is still never enumerated, so internal WordPress and plugin keys stay out.
+- Repeater and flexible-content **sub-fields** are reachable through their parent's value and are no longer candidates for top-level `custom_meta` keys.
+- **Complex field types no longer serialise to `""`.** A `WP_Term` (taxonomy field returning objects) now arrives as `{id, name, slug, taxonomy, permalink}` and a `WP_User` (user field) as `{id, display_name}` — public identity only, never the address. `stdClass` and `JsonSerializable` values are unwrapped and sanitised like arrays. Post objects keep their existing `{id, title, permalink}` shape, scalars keep their types (`0` stays a number, `false` stays a boolean), and nesting is preserved to a depth of 16.
+- Works identically through inline preloading and the REST/AJAX path — both go through `PostPayload::build()`, so a trigger added by infinite scroll gets the same payload as one the page rendered.
+- Inline triggers still take **no network request** on click.
+
+**New in the payload**
+
+- `fields_loaded` — the base fields an entry actually built. The frontend compares it against `window.LoopPopupBridge.baseFields` and, if an entry is short (only possible when a site trims with `lpb_preload_fields`), fetches the complete payload from REST **before** dispatching `lpb:item-selected`. A listener never receives a partial object.
+- `meta_keys_loaded` now reports the post's own keys as well as the ones the caller asked for.
+
+**New filters**
+
+- `lpb_post_meta_keys` (`array $keys, int $post_id`) — the complete custom field key set for a post. The lever for page weight, and the way to keep a sensitive field out of a public payload. A key dropped here is not fetched back on demand.
+- `lpb_preload_fields` now receives a third argument: the base fields the page's popups bind, as context. Existing two-argument callbacks are unaffected.
+
+**Page weight and upgrading**
+
+- Always inlining `content` costs roughly 20 ms and 174 KB per entry on Elementor-built posts. Trim it with `lpb_preload_fields` where that trade is wrong; the frontend fetches it on demand, so trimming stays a performance choice and never a correctness one. See [Page weight](#page-weight).
+- **Purge your full-page cache after deploying.** Cached pages keep serving the old, narrower payload until you do. The popup scanner's transient re-scans on its own (it is version-stamped). See [Cache refresh after deploying 1.9.0](#cache-refresh-after-deploying-190).
+- **Review your ACF fields on public post types.** Every one of them is now returned for published posts without being asked for.
+
+**Other**
+
+- Added a regression suite that runs with no database, site or network: `php tests/run-tests.php` and `node tests/run-js-tests.js`.
+- `FieldRegistry::get_post_meta_keys()` and `FieldRegistry::is_acf_field()` are new public helpers.
 
 ### 1.8.1
 - Fixed **Clicked Post Field** not populating in Elementor atomic text widgets (Atomic Heading, Paragraph and Button text). Elementor's atomic HTML sanitiser (`Html_Prop_Type::sanitize_allowed_html()`) strips every attribute from the tag's `<span>`, so the binding rendered as a bare `<span>Fallback</span>` the frontend never found. While a bound atomic widget renders, the tag now emits an inert token that survives sanitisation, and the plugin swaps the real span back in once the widget has rendered. **Before**/**After** text is kept, so `Presented By: <span data-lpb-field="meta" …>` renders in full.

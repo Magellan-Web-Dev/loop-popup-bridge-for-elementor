@@ -25,9 +25,9 @@ final class PostPayload
     /**
      * Every base field the payload can carry.
      *
-     * `id`, `custom_meta` and `meta_keys_loaded` are deliberately absent: they are
-     * structural rather than content, and the frontend's cache bookkeeping reads
-     * all three unconditionally.
+     * `id`, `custom_meta`, `meta_keys_loaded` and `fields_loaded` are deliberately
+     * absent: they are structural rather than content, and the frontend's cache
+     * bookkeeping reads all four unconditionally.
      *
      * @var string[]
      */
@@ -45,6 +45,18 @@ final class PostPayload
     ];
 
     /**
+     * Recursion ceiling for meta sanitisation.
+     *
+     * ACF nests as deep as an author builds — a flexible-content layout holding a
+     * repeater holding a group — and an object graph (a post object field whose
+     * value resolves to something holding another object) can in principle cycle.
+     * Sixteen is far past any real field tree and still a hard stop.
+     *
+     * @var int
+     */
+    private const MAX_META_DEPTH = 16;
+
+    /**
      * Builds the payload for one post, or a WP_Error when it must not be exposed.
      *
      * Access checks, in order:
@@ -53,8 +65,14 @@ final class PostPayload
      *   3. Post is not password-protected.
      *   4. Post type is publicly accessible.
      *
+     * Custom fields are NOT driven by what the caller asks for. Every field that
+     * belongs to the post is included (see FieldRegistry::get_post_meta_keys), so a
+     * listener can read a value no popup displays. $requested_meta_keys only widens
+     * that set, for a binding naming a key the post itself does not carry.
+     *
      * @param  int           $post_id             Post to describe.
-     * @param  string[]      $requested_meta_keys Meta keys the caller wants, pre-allowlist.
+     * @param  string[]      $requested_meta_keys Extra meta keys the caller wants on top of
+     *                                            the post's own, pre-allowlist.
      * @param  string[]|null $fields              Base fields to include; null means all of
      *                                            them. REST passes null so its response is
      *                                            always complete and can serve as the
@@ -103,8 +121,8 @@ final class PostPayload
             array_map('sanitize_key', $requested_meta_keys)
         )));
 
-        $allowed_keys = self::resolve_allowed_meta_keys($requested_meta_keys);
-        $fields       = self::resolve_fields($fields);
+        $meta_keys = self::resolve_meta_keys($post_id, $requested_meta_keys);
+        $fields    = self::resolve_fields($fields);
 
         $data = ['id' => $post->ID];
 
@@ -128,14 +146,23 @@ final class PostPayload
             };
         }
 
-        $data['custom_meta'] = self::get_meta($post->ID, $allowed_keys);
+        $data['custom_meta'] = self::get_meta($post->ID, $meta_keys);
 
-        // The keys the caller ASKED for, not the ones that survived the allowlist.
-        // The frontend uses this to tell "loaded and empty" from "never requested"
-        // (see isUnloadedMetaBinding in loop-popup-bridge.js): a key that can never
-        // arrive because it is not allowlisted still counts as resolved, so the
-        // binding renders its configured fallback instead of waiting forever.
-        $data['meta_keys_loaded'] = $requested_meta_keys;
+        // Every key this payload settles, which is the post's own fields plus
+        // whatever the caller asked for — including keys that did NOT survive the
+        // allowlist. The frontend uses this to tell "loaded and empty" from "never
+        // requested" (see isUnloadedMetaBinding in loop-popup-bridge.js): a key that
+        // can never arrive because it is not allowlisted still counts as resolved, so
+        // the binding renders its configured fallback instead of waiting forever.
+        $data['meta_keys_loaded'] = array_values(array_unique(
+            array_merge($requested_meta_keys, $meta_keys)
+        ));
+
+        // The same answer for base fields. The inline payload can be trimmed through
+        // lpb_preload_fields, so the frontend cannot assume a page-rendered entry is
+        // complete; this is how it tells a trimmed entry from a complete one without
+        // guessing from which keys happen to be present.
+        $data['fields_loaded'] = $fields;
 
         return $data;
     }
@@ -252,34 +279,49 @@ final class PostPayload
     }
 
     /**
-     * Intersects the requested meta keys with the server-side allowlist.
+     * Resolves the custom field keys this payload will carry.
      *
-     * By default the allowlist holds every registered ACF field name; anything
-     * else must be opted in via the lpb_allowed_meta_keys filter.
+     * The post's own keys come first and need no asking: every ACF field that
+     * belongs to the post, plus the keys a site opted in through
+     * `lpb_allowed_meta_keys`. That is what makes `custom_meta` complete for a
+     * listener regardless of what any popup binds.
+     *
+     * Requested keys are then folded in, gated on the allowlist. They are no
+     * longer the source of the payload — only a widening of it, for the case the
+     * post cannot answer for itself: a binding naming an ACF field that belongs to
+     * a different post type, say, which resolves to an empty value rather than
+     * leaving the binding permanently unresolved on the frontend.
+     *
+     * Nothing here enumerates raw post meta, so internal WordPress and plugin keys
+     * (`_edit_lock`, `_elementor_data`, …) are never exposed.
      *
      * Example (in a theme or plugin):
      *   add_filter('lpb_allowed_meta_keys', fn($keys) => [...$keys, 'event_date', 'ticket_url']);
      *
-     * @param  string[] $requested  Keys requested by the caller.
-     * @return string[]             Keys that pass the allowlist check.
+     * @param  string[] $requested  Extra keys requested by the caller.
+     * @return string[]             Keys whose values will be read.
      */
-    private static function resolve_allowed_meta_keys(array $requested): array
+    private static function resolve_meta_keys(int $post_id, array $requested): array
     {
-        $allowlist = FieldRegistry::get_allowed_meta_keys();
+        $keys = FieldRegistry::get_post_meta_keys($post_id);
 
-        if (empty($allowlist) || empty($requested)) {
-            return [];
+        if (!empty($requested)) {
+            $allowlist = FieldRegistry::get_allowed_meta_keys();
+
+            if (!empty($allowlist)) {
+                $keys = array_merge($keys, array_intersect($requested, $allowlist));
+            }
         }
 
-        return array_values(array_intersect($requested, $allowlist));
+        return array_values(array_unique($keys));
     }
 
     /**
-     * Retrieves and sanitises the value of each allowlisted meta key for a post.
+     * Retrieves and sanitises the value of each resolved meta key for a post.
      *
-     * Only processes keys already verified by resolve_allowed_meta_keys().
+     * Only processes keys already verified by resolve_meta_keys().
      *
-     * @param  string[] $keys  Allowlisted meta keys to fetch.
+     * @param  string[] $keys  Resolved meta keys to fetch.
      * @return array<string, mixed>  Map of meta key to sanitised value.
      */
     private static function get_meta(int $post_id, array $keys): array
@@ -294,10 +336,16 @@ final class PostPayload
 
     /**
      * Retrieves an ACF-formatted value when available, otherwise raw post meta.
+     *
+     * The ACF call is skipped for a key ACF has never heard of. For those keys ACF
+     * synthesises a pseudo-field and hands back the raw meta anyway, so the result
+     * is unchanged — but the payload now reads every key a post carries rather than
+     * the handful a popup binds, and doing that work per key for every manually
+     * allowlisted key on every post is work with no answer in it.
      */
     private static function get_meta_value(int $post_id, string $key): mixed
     {
-        if (function_exists('get_field')) {
+        if (function_exists('get_field') && FieldRegistry::is_acf_field($key)) {
             $acf_value = get_field($key, $post_id);
 
             if (null !== $acf_value && '' !== $acf_value) {
@@ -310,10 +358,36 @@ final class PostPayload
 
     /**
      * Sanitizes scalar and common object/array meta values for public output.
+     *
      * Strings are passed through wp_kses_post() so HTML markup (e.g. from ACF
      * wysiwyg or textarea fields) is preserved while unsafe tags are stripped.
+     * Scalars keep their PHP type, so a number field stays a number in JS and a
+     * true/false field stays a boolean — the frontend's "unknown is not empty"
+     * rules depend on `false` and `0` surviving as themselves.
+     *
+     * Arrays recurse with their keys intact: that is what carries a repeater, a
+     * group, a flexible-content layout, a Google Map, an image array, a
+     * relationship list. Nested arrays are the normal case, not the exception.
+     *
+     * Objects are the case worth naming, because the previous version of this
+     * method turned every one it did not recognise into an empty string — silent
+     * data loss that only showed up once the payload stopped being driven by
+     * bindings and started carrying every field a post has. The ACF return formats
+     * that hand back an object are each given a shape here:
+     *
+     *   post_object / relationship (object) → WP_Post
+     *   taxonomy (object)                   → WP_Term
+     *   user (array) → nested, (object)     → WP_User
+     *
+     * Anything else that can describe itself (JsonSerializable, stdClass — ACF's
+     * own return format for a few third-party field types) is unwrapped and
+     * recursed. An object that is none of those still becomes '' rather than being
+     * exploded with get_object_vars(), which would publish whatever internals it
+     * happens to hold.
+     *
+     * @param int $depth Recursion depth; see MAX_META_DEPTH.
      */
-    private static function sanitize_meta_value(mixed $value): mixed
+    private static function sanitize_meta_value(mixed $value, int $depth = 0): mixed
     {
         if (is_string($value)) {
             return wp_kses_post($value);
@@ -321,6 +395,10 @@ final class PostPayload
 
         if (is_int($value) || is_float($value) || is_bool($value) || null === $value) {
             return $value;
+        }
+
+        if ($depth >= self::MAX_META_DEPTH) {
+            return '';
         }
 
         if ($value instanceof \WP_Post) {
@@ -331,14 +409,43 @@ final class PostPayload
             ];
         }
 
+        if ($value instanceof \WP_Term) {
+            $link = get_term_link($value);
+
+            return [
+                'id'        => (int) $value->term_id,
+                'name'      => esc_html((string) $value->name),
+                'slug'      => esc_html((string) $value->slug),
+                'taxonomy'  => sanitize_key((string) $value->taxonomy),
+                'permalink' => is_string($link) ? esc_url($link) : '',
+            ];
+        }
+
+        if ($value instanceof \WP_User) {
+            // Public-facing identity only. A user field must not become a way to
+            // read an address or a login off the front end of the site.
+            return [
+                'id'           => (int) $value->ID,
+                'display_name' => esc_html((string) $value->display_name),
+            ];
+        }
+
         if (is_array($value)) {
             $sanitized = [];
 
             foreach ($value as $key => $item) {
-                $sanitized[$key] = self::sanitize_meta_value($item);
+                $sanitized[$key] = self::sanitize_meta_value($item, $depth + 1);
             }
 
             return $sanitized;
+        }
+
+        if ($value instanceof \JsonSerializable) {
+            return self::sanitize_meta_value($value->jsonSerialize(), $depth + 1);
+        }
+
+        if ($value instanceof \stdClass) {
+            return self::sanitize_meta_value(get_object_vars($value), $depth + 1);
         }
 
         return '';
